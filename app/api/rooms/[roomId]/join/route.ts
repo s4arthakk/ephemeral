@@ -1,55 +1,40 @@
 import { NextResponse } from "next/server";
 import { redis, roomKey, JOIN_SCRIPT } from "@/lib/redis";
-import { joinLimiter, getClientIp } from "@/lib/ratelimit";
-
-export const runtime = "nodejs";
+import { rateLimited } from "@/lib/ratelimit";
+import { isRoomId, newSeat, readId } from "@/lib/seats";
+import type { Seat } from "@/lib/rooms";
 
 export async function POST(
   req: Request,
-  { params }: { params: { roomId: string } }
+  { params }: { params: Promise<{ roomId: string }> }
 ) {
-  const ip = getClientIp(req);
-  const { success } = await joinLimiter.limit(ip);
-  if (!success) {
-    return NextResponse.json(
-      { error: "Too many requests. Please slow down." },
-      { status: 429 }
-    );
-  }
+  const limited = await rateLimited(req, "join");
+  if (limited) return limited;
 
-  const { roomId } = params;
-  if (!roomId || roomId.length > 32) {
+  const { roomId } = await params;
+  if (!isRoomId(roomId)) {
     return NextResponse.json({ error: "Invalid room id" }, { status: 400 });
   }
 
-  // Atomic check-and-increment. Flips status to "locked" in the same op
-  // when capacity is reached; "locked" never reverts to "open".
-  const result = (await redis.eval(
+  const { memberId, secret, secretHash } = newSeat();
+  const [status, seatsTaken, maxParticipants, hostId] = (await redis.eval(
     JOIN_SCRIPT,
     [roomKey(roomId)],
-    []
-  )) as [string, number];
+    [memberId, secretHash]
+  )) as [string, number, number, string];
 
-  const [status, currentCount] = result;
-
-  switch (status) {
-    case "ok":
-      return NextResponse.json({ ok: true, currentCount });
-    case "locked":
-      return NextResponse.json(
-        { error: "This chat is full.", reason: "locked" },
-        { status: 403 }
-      );
-    case "closed":
-      return NextResponse.json(
-        { error: "This chat has ended.", reason: "closed" },
-        { status: 410 }
-      );
-    case "not_found":
-    default:
-      return NextResponse.json(
-        { error: "This chat does not exist or has ended.", reason: "not_found" },
-        { status: 404 }
-      );
+  if (status === "ok") {
+    const seat: Seat = {
+      memberId,
+      secret,
+      hostId: readId(hostId),
+      maxParticipants,
+      seatsTaken,
+    };
+    return NextResponse.json({ seat });
   }
+  if (status === "locked") {
+    return NextResponse.json({ reason: "full" }, { status: 403 });
+  }
+  return NextResponse.json({ reason: "ended" }, { status: 404 });
 }

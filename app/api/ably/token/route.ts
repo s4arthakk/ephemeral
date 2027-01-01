@@ -1,51 +1,37 @@
 import { NextResponse } from "next/server";
-import Ably from "ably";
-
-export const runtime = "nodejs";
+import { ablyRest } from "@/lib/ably";
+import { rateLimited } from "@/lib/ratelimit";
+import { authenticate, isRoomId, readBody } from "@/lib/seats";
+import { controlChannel, roomChannel } from "@/lib/rooms";
 
 /**
- * Issues a short-lived, channel-scoped Ably token.
- * The root ABLY_API_KEY never leaves the server.
+ * Issues a short-lived Ably token, only to someone who holds a seat.
  *
- * The token is scoped to a single `room-{roomId}` channel with only
- * publish/subscribe/presence capabilities — no history, no persistence.
+ * Members can publish to the room channel but only listen to the control
+ * channel. Neither grants history.
  */
 export async function POST(req: Request) {
-  let body: { roomId?: unknown; clientId?: unknown };
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
+  const limited = await rateLimited(req, "member");
+  if (limited) return limited;
 
-  const roomId = typeof body.roomId === "string" ? body.roomId : "";
-  const clientId = typeof body.clientId === "string" ? body.clientId : "";
-
-  if (!roomId || roomId.length > 32 || !/^[A-Za-z0-9_-]+$/.test(roomId)) {
+  const body = await readBody(req);
+  const { roomId } = body;
+  if (!isRoomId(roomId)) {
     return NextResponse.json({ error: "Invalid room id" }, { status: 400 });
   }
-  if (!clientId || clientId.length > 64) {
-    return NextResponse.json({ error: "clientId is required" }, { status: 400 });
+
+  const auth = await authenticate(roomId, body);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
 
-  const apiKey = process.env.ABLY_API_KEY;
-  if (!apiKey) {
-    return NextResponse.json(
-      { error: "Server misconfigured" },
-      { status: 500 }
-    );
-  }
-
-  const ably = new Ably.Rest({ key: apiKey });
-
-  const tokenRequest = await ably.auth.createTokenRequest({
-    clientId,
+  const tokenRequest = await ablyRest().auth.createTokenRequest({
+    clientId: auth.memberId,
     ttl: 60 * 60 * 1000, // 1 hour
     capability: {
-      // Scoped to this room's channel only. No history capability.
-      [`room-${roomId}`]: ["publish", "subscribe", "presence"],
+      [roomChannel(roomId)]: ["publish", "subscribe", "presence"],
+      [controlChannel(roomId)]: ["subscribe"],
     },
   });
-
   return NextResponse.json(tokenRequest);
 }

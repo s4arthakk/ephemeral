@@ -1,19 +1,25 @@
 import { NextResponse } from "next/server";
 import { redis, roomKey, LEAVE_SCRIPT } from "@/lib/redis";
-
-export const runtime = "nodejs";
+import { rateLimited } from "@/lib/ratelimit";
+import { isRoomId, readBody, readCredentials } from "@/lib/seats";
 
 export async function POST(
-  _req: Request,
-  { params }: { params: { roomId: string } }
+  req: Request,
+  { params }: { params: Promise<{ roomId: string }> }
 ) {
-  const { roomId } = params;
-  if (!roomId || roomId.length > 32) {
-    return NextResponse.json({ error: "Invalid room id" }, { status: 400 });
+  const limited = await rateLimited(req, "member");
+  if (limited) return limited;
+
+  const { roomId } = await params;
+  const creds = readCredentials(await readBody(req));
+  if (!isRoomId(roomId) || !creds) {
+    return NextResponse.json({ error: "Invalid request" }, { status: 400 });
   }
 
-  // Decrements currentCount. NEVER changes a "locked" status back to "open".
-  await redis.eval(LEAVE_SCRIPT, [roomKey(roomId)], []);
-
+  await redis.eval(
+    LEAVE_SCRIPT,
+    [roomKey(roomId)],
+    [creds.memberId, creds.secretHash]
+  );
   return NextResponse.json({ ok: true });
 }

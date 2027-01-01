@@ -1,48 +1,40 @@
 import { NextResponse } from "next/server";
-import { redis, roomKey, CLOSE_SCRIPT } from "@/lib/redis";
-
-export const runtime = "nodejs";
+import { endRoom } from "@/lib/ably";
+import { rateLimited } from "@/lib/ratelimit";
+import { authenticate, isRoomId, readBody } from "@/lib/seats";
 
 export async function POST(
   req: Request,
-  { params }: { params: { roomId: string } }
+  { params }: { params: Promise<{ roomId: string }> }
 ) {
-  const { roomId } = params;
-  if (!roomId || roomId.length > 32) {
+  const limited = await rateLimited(req, "member");
+  if (limited) return limited;
+
+  const { roomId } = await params;
+  if (!isRoomId(roomId)) {
     return NextResponse.json({ error: "Invalid room id" }, { status: 400 });
   }
 
-  let body: { clientId?: unknown };
+  const auth = await authenticate(roomId, await readBody(req));
+  if (!auth.ok) {
+    // Already gone counts as closed.
+    if (auth.status === 404) return NextResponse.json({ ok: true });
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+  if (!auth.isHost) {
+    return NextResponse.json(
+      { error: "Only the person who started the chat can end it." },
+      { status: 403 }
+    );
+  }
+
   try {
-    body = await req.json();
+    await endRoom(roomId);
   } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+    return NextResponse.json(
+      { error: "The chat couldn't be ended. Try again." },
+      { status: 502 }
+    );
   }
-
-  const clientId = typeof body.clientId === "string" ? body.clientId : "";
-  if (!clientId) {
-    return NextResponse.json({ error: "clientId is required" }, { status: 400 });
-  }
-
-  // Creator-only close: verifies creatorClientId, then deletes the Redis key.
-  // The client publishes the `session-closed` Ably event separately.
-  const result = (await redis.eval(
-    CLOSE_SCRIPT,
-    [roomKey(roomId)],
-    [clientId]
-  )) as string;
-
-  switch (result) {
-    case "ok":
-      return NextResponse.json({ ok: true });
-    case "forbidden":
-      return NextResponse.json(
-        { error: "Only the session creator can close the chat." },
-        { status: 403 }
-      );
-    case "not_found":
-    default:
-      // Already gone — treat as closed.
-      return NextResponse.json({ ok: true });
-  }
+  return NextResponse.json({ ok: true });
 }

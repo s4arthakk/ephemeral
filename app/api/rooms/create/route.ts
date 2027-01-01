@@ -1,33 +1,15 @@
 import { NextResponse } from "next/server";
 import { nanoid } from "nanoid";
-import { redis, roomKey, ROOM_TTL_SECONDS } from "@/lib/redis";
-import { createLimiter, getClientIp } from "@/lib/ratelimit";
-
-export const runtime = "nodejs";
-
-const MIN_PARTICIPANTS = 2;
-const MAX_PARTICIPANTS = 50;
+import { redis, roomKey, memberField, ROOM_TTL_SECONDS } from "@/lib/redis";
+import { rateLimited } from "@/lib/ratelimit";
+import { newSeat, readBody } from "@/lib/seats";
+import { MAX_PARTICIPANTS, MIN_PARTICIPANTS, type Seat } from "@/lib/rooms";
 
 export async function POST(req: Request) {
-  // Per-IP rate limit
-  const ip = getClientIp(req);
-  const { success } = await createLimiter.limit(ip);
-  if (!success) {
-    return NextResponse.json(
-      { error: "Too many requests. Please slow down." },
-      { status: 429 }
-    );
-  }
+  const limited = await rateLimited(req, "create");
+  if (limited) return limited;
 
-  let body: { maxParticipants?: unknown; creatorClientId?: unknown };
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
-
-  // Server-side validation of maxParticipants (2–50)
-  const maxParticipants = Number(body.maxParticipants);
+  const maxParticipants = Number((await readBody(req)).maxParticipants);
   if (
     !Number.isInteger(maxParticipants) ||
     maxParticipants < MIN_PARTICIPANTS ||
@@ -35,33 +17,35 @@ export async function POST(req: Request) {
   ) {
     return NextResponse.json(
       {
-        error: `maxParticipants must be an integer between ${MIN_PARTICIPANTS} and ${MAX_PARTICIPANTS}`,
+        error: `Choose between ${MIN_PARTICIPANTS} and ${MAX_PARTICIPANTS} seats.`,
       },
       { status: 400 }
     );
   }
 
-  const creatorClientId =
-    typeof body.creatorClientId === "string" ? body.creatorClientId : "";
-  if (!creatorClientId || creatorClientId.length > 64) {
-    return NextResponse.json(
-      { error: "creatorClientId is required" },
-      { status: 400 }
-    );
-  }
-
   const roomId = nanoid(12);
-  const key = roomKey(roomId);
+  const { memberId, secret, secretHash } = newSeat();
 
-  // Metadata ONLY. No message content, no names, no keys — ever.
-  await redis.hset(key, {
-    creatorClientId,
+  // Metadata ONLY. No message content, no names, no encryption keys.
+  await redis
+    .multi()
+    .hset(roomKey(roomId), {
+      creatorClientId: memberId,
+      maxParticipants,
+      currentCount: 1, // the creator takes the first seat
+      status: "open",
+      createdAt: Date.now(),
+      [memberField(memberId)]: secretHash,
+    })
+    .expire(roomKey(roomId), ROOM_TTL_SECONDS)
+    .exec();
+
+  const seat: Seat = {
+    memberId,
+    secret,
+    hostId: memberId,
     maxParticipants,
-    currentCount: 1, // creator counts as the first participant
-    status: "open",
-    createdAt: Date.now(),
-  });
-  await redis.expire(key, ROOM_TTL_SECONDS);
-
-  return NextResponse.json({ roomId });
+    seatsTaken: 1,
+  };
+  return NextResponse.json({ roomId, seat });
 }

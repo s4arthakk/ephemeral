@@ -1,11 +1,12 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
-  experimental: {
-    // Keep the Ably Node SDK external to the server bundle so webpack
-    // doesn't try to bundle its optional deps (got/keyv/etc).
-    serverComponentsExternalPackages: ["ably"],
-  },
+  // Keep the Ably Node SDK external to the server bundle so its optional
+  // dependencies (got/keyv/etc) aren't bundled.
+  serverExternalPackages: ["ably"],
+  // Stop `next dev` from generating AGENTS.md.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
 };
 
 export default nextConfig;

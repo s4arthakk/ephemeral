@@ -2,12 +2,18 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { generateRoomKey, exportKeyBase64 } from "@/lib/crypto";
+import { NameField } from "@/components/NameField";
+import { Pad } from "@/components/Pad";
+import { exportKeyBase64, generateRoomKey } from "@/lib/crypto";
+import { MAX_PARTICIPANTS, MIN_PARTICIPANTS } from "@/lib/rooms";
+import { saveSession } from "@/lib/session";
+
+const SEAT_CHOICES = [2, 3, 4, 5, 6, 8, 12];
 
 export default function LandingPage() {
   const router = useRouter();
   const [name, setName] = useState("");
-  const [maxParticipants, setMaxParticipants] = useState(5);
+  const [seats, setSeats] = useState("4");
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -17,95 +23,106 @@ export default function LandingPage() {
 
     const trimmed = name.trim();
     if (!trimmed) {
-      setError("Please enter a display name.");
+      setError("Enter a name so people know who’s writing.");
       return;
     }
+    const maxParticipants = Number(seats);
     if (
       !Number.isInteger(maxParticipants) ||
-      maxParticipants < 2 ||
-      maxParticipants > 50
+      maxParticipants < MIN_PARTICIPANTS ||
+      maxParticipants > MAX_PARTICIPANTS
     ) {
-      setError("Max participants must be between 2 and 50.");
+      setError(`Choose between ${MIN_PARTICIPANTS} and ${MAX_PARTICIPANTS} seats.`);
       return;
     }
 
     setCreating(true);
     try {
-      // Stable per-tab client id (identifies the creator to the server;
-      // no account, no auth beyond this).
-      const clientId = crypto.randomUUID().replace(/-/g, "").slice(0, 32);
-
       const res = await fetch("/api/rooms/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ maxParticipants, creatorClientId: clientId }),
+        body: JSON.stringify({ maxParticipants }),
       });
-
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error ?? "Failed to create the chat.");
+        throw new Error(data.error ?? "The room couldn’t be opened. Try again.");
       }
 
-      const { roomId } = await res.json();
-
-      // Generate the AES-GCM 256-bit key CLIENT-SIDE, after room creation.
-      // It goes into the URL fragment only — never in any request.
-      const key = await generateRoomKey();
-      const keyB64 = await exportKeyBase64(key);
-
-      // sessionStorage holds only name/role/clientId for the redirect handoff
-      // — NEVER the encryption key.
-      sessionStorage.setItem(
-        `ephemeral-room-${roomId}`,
-        JSON.stringify({ name: trimmed, role: "creator", clientId })
-      );
-
-      router.push(`/room/${roomId}#key=${keyB64}`);
+      // The AES-GCM 256-bit key is made here, in the browser. It goes into the
+      // URL fragment only, never into any request or storage.
+      const key = await exportKeyBase64(await generateRoomKey());
+      saveSession(data.roomId, { name: trimmed, seat: data.seat });
+      router.push(`/room/${data.roomId}#key=${key}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong.");
+      setError(
+        err instanceof TypeError
+          ? "No connection. Check your internet and try again."
+          : (err as Error).message
+      );
       setCreating(false);
     }
   }
 
   return (
-    <main className="container">
-      <div className="card">
-        <span className="badge">End-to-end encrypted · Nothing stored</span>
-        <h1>Ephemeral Chat</h1>
-        <p className="subtitle">
-          Start a secure, disposable chat room. Messages are encrypted in your
-          browser and vanish forever when the session ends.
+    <main className="stage stage-start">
+      <div className="pitch">
+        <h1>A chat room that wipes clean</h1>
+        <p>
+          Write to a few people in private. When you end the chat, it disappears
+          from everyone’s screen, and there is no saved copy to go back to.
         </p>
-
-        <form onSubmit={handleCreate}>
-          <label htmlFor="name">Your display name</label>
-          <input
-            id="name"
-            type="text"
-            value={name}
-            maxLength={32}
-            placeholder="e.g. Alex"
-            onChange={(e) => setName(e.target.value)}
-            autoComplete="off"
-          />
-
-          <label htmlFor="max">Max participants (2–50)</label>
-          <input
-            id="max"
-            type="number"
-            min={2}
-            max={50}
-            value={maxParticipants}
-            onChange={(e) => setMaxParticipants(Number(e.target.value))}
-          />
-
-          <button className="btn-primary" type="submit" disabled={creating}>
-            {creating ? "Creating…" : "Start secure chat"}
-          </button>
-
-          {error && <p className="error">{error}</p>}
-        </form>
       </div>
+      <Pad>
+        <form className="film-form" onSubmit={handleCreate} noValidate>
+          <NameField
+            value={name}
+            onChange={setName}
+            disabled={creating}
+            error={error}
+          />
+          <fieldset disabled={creating}>
+            <legend>Seats, including yours</legend>
+            <div className="seat-picker">
+              {SEAT_CHOICES.map((n) => (
+                <label key={n}>
+                  <input
+                    type="radio"
+                    name="seats"
+                    value={n}
+                    checked={seats === String(n)}
+                    onChange={() => setSeats(String(n))}
+                  />
+                  <span>{n}</span>
+                </label>
+              ))}
+              <label className="seat-other">
+                or up to {MAX_PARTICIPANTS}
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={MIN_PARTICIPANTS}
+                  max={MAX_PARTICIPANTS}
+                  value={seats}
+                  onChange={(e) => setSeats(e.target.value)}
+                />
+              </label>
+            </div>
+            <p className="note">
+              Once every seat is taken, the link stops working for good.
+            </p>
+          </fieldset>
+          <div className="film-actions">
+            <button className="btn" disabled={creating}>
+              {creating ? "Opening…" : "Open the room"}
+            </button>
+            {error && (
+              <p className="error" id="form-error" role="alert">
+                {error}
+              </p>
+            )}
+          </div>
+        </form>
+      </Pad>
     </main>
   );
 }
